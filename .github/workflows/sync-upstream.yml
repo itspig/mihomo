@@ -1,0 +1,102 @@
+name: sync-upstream
+
+# 自动同步上游 MetaCubeX/mihomo 的 release tag 到本 fork。
+#
+# 为什么只同步 tag、不碰 main 分支：
+#   本 fork 的 main 分支树从创建起就不完整（缺 Go 源码），且 GitHub 认为
+#   已与上游同步、拒绝 merge-upstream。因此走「直接抓上游 tag」这条路：
+#   tag 上的源码是完整的，build-lean.yml 也正是按 `ref: <tag>` 检出构建。
+#
+# 同步到新 tag 后会自动触发 build-lean.yml（workflow_dispatch），
+# 因此只需要本工作流，不必给 build-lean 再加 push tag 触发器。
+
+on:
+  schedule:
+    # 每天 03:17 UTC（北京时间 11:17）检查一次
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write   # 用于触发 build-lean
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve latest upstream tag
+        id: up
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          LATEST=$(gh api repos/MetaCubeX/mihomo/releases/latest --jq '.tag_name')
+          echo "upstream latest = ${LATEST}"
+          echo "tag=${LATEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Check whether already present
+        id: chk
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.up.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "tag ${TAG} already in fork, nothing to do"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "tag ${TAG} missing in fork, will sync"
+          fi
+
+      - name: Checkout fork (for push credentials)
+        if: steps.chk.outputs.exists == 'false'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          # main 可能不完整，这里只需要一个可用的 git 仓库来推送 tag
+          ref: main
+
+      - name: Fetch upstream tag and push
+        if: steps.chk.outputs.exists == 'false'
+        env:
+          TAG: ${{ steps.up.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/MetaCubeX/mihomo.git
+          # 只取该 tag 的提交，不需要完整历史
+          git fetch --depth 1 upstream "refs/tags/${TAG}:refs/tags/${TAG}"
+          git tag -l "$TAG"
+
+          # 推送 tag（tag 上的树是完整的，与 fork main 无关）
+          git push origin "refs/tags/${TAG}:refs/tags/${TAG}"
+
+      - name: Trigger build
+        if: steps.chk.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.up.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # 用 `git check-ref-format` 之外的方式判断：GH 要求 tag 名合法
+          gh workflow run build-lean.yml \
+            --repo "$GITHUB_REPOSITORY" \
+            --ref main \
+            -f version="${TAG}"
+          echo "triggered build-lean for ${TAG}"
+
+      - name: Summary
+        run: |
+          {
+            echo "### sync-upstream"
+            echo ""
+            echo "- 上游最新 tag: \`${{ steps.up.outputs.tag }}\`"
+            echo "- fork 中已存在: \`${{ steps.chk.outputs.exists }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
