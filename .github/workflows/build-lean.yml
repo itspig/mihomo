@@ -1,0 +1,120 @@
+name: build-lean
+
+# 为 Xiaomi AX6S (mediatek/mt7622, aarch64, OpenWrt 25.12) 构建精简版 mihomo。
+# 动机：上游 release 的 linux-arm64 静态包约 55 MiB，而该机 overlay 仅剩 65 MiB，
+#       装入后几乎无余量，sysupgrade 会因空间不足失败。
+# 做法：仅保留当前配置用到的协议入站/出站，裁掉其余协议以显著缩小体积。
+#
+# 触发：手动 / 打 tag
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本标签（留空则用日期时间）'
+        required: false
+        default: ''
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 路由器：arm64（AX6S / mt7622）
+          - goarch: arm64
+            goarm: ''
+            name: linux-arm64-lean
+            # 裁剪：去掉 easytier/tailscale/zerotier 三个大型 P2P 依赖
+            tags: with_gvisor,no_easytier,no_tailscale,no_zerotier,no_fake_tcp
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        run: |
+          if [ -n "${{ github.event.inputs.version }}" ]; then
+            echo "ver=${{ github.event.inputs.version }}" >> "$GITHUB_OUTPUT"
+          elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            echo "ver=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "ver=lean-$(date -u +%Y%m%d-%H%M)" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          # 上游 CI 使用 go 1.26；go.mod 的 go 1.20 只是下限
+          go-version: '1.26'
+          check-latest: true
+          cache: false
+
+      - name: Build lean binary
+        env:
+          CGO_ENABLED: '0'
+          GOOS: linux
+          GOARCH: ${{ matrix.goarch }}
+          GOARM: ${{ matrix.goarm }}
+          VERSION: ${{ steps.ver.outputs.ver }}
+        run: |
+          set -eux
+          BUILDTIME=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+          go build -v \
+            -tags "${{ matrix.tags }}" \
+            -trimpath \
+            -ldflags "-X 'github.com/metacubex/mihomo/constant.Version=${VERSION}' \
+                      -X 'github.com/metacubex/mihomo/constant.BuildTime=${BUILDTIME}' \
+                      -w -s -buildid=" \
+            -o mihomo \
+            .
+          ls -l mihomo
+          file mihomo || true
+          echo "SIZE_BYTES=$(stat -c%s mihomo)" >> "$GITHUB_ENV"
+
+      - name: Sanity check binary
+        run: |
+          set -eux
+          ./mihomo -v
+          # 未启用 tun 的配置做一次纯解析校验，确保二进制可用
+          printf 'mixed-port: 17890\nmode: rule\nlog-level: error\nproxies: []\nrules:\n  - MATCH,DIRECT\n' > /tmp/min.yaml
+          ./mihomo -t -d /tmp/mihomo-chk -f /tmp/min.yaml
+          ./mihomo -d /tmp/size-chk -v >/dev/null
+
+      - name: Package
+        run: |
+          set -eux
+          OUT="mihomo-${{ matrix.name }}-${{ steps.ver.outputs.ver }}"
+          gzip -9 -c mihomo > "${OUT}.gz"
+          sha256sum mihomo > "${OUT}.sha256"
+          cat mihomo >> "${OUT}.sha256"
+          ls -l "${OUT}.gz" "${OUT}.sha256"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mihomo-${{ matrix.name }}-${{ steps.ver.outputs.ver }}
+          path: |
+            mihomo-*.gz
+            mihomo-*.sha256
+
+      - name: Publish release
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.ver }}
+          name: ${{ steps.ver.outputs.ver }}
+          files: |
+            mihomo-*.gz
+            mihomo-*.sha256
+          draft: false
+          generate_release_notes: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
