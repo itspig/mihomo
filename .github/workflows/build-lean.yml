@@ -37,6 +37,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          # 注意：fork 的 main 分支树不完整（缺 Go 源码），tag 分支才是完整源码
+          ref: v1.19.34
+          fetch-depth: 1
 
       - name: Resolve version
         id: ver
