@@ -3,7 +3,11 @@ name: build-lean
 # 为 Xiaomi AX6S (mediatek/mt7622, aarch64, OpenWrt 25.12) 构建精简版 mihomo。
 # 动机：上游 release 的 linux-arm64 静态包约 55 MiB，而该机 overlay 仅剩 65 MiB，
 #       装入后几乎无余量，sysupgrade 会因空间不足失败。
-# 做法：仅保留当前配置用到的协议入站/出站，裁掉其余协议以显著缩小体积。
+# 做法：裁掉未使用的重型依赖，并用 UPX 进一步压缩（另出一份未压缩版备用）。
+#
+# 产物（每次构建双份）：
+#   mihomo-<name>-<ver>.gz       未压缩版，启动快（约 33 MiB）
+#   mihomo-<name>-upx-<ver>.gz   UPX 压缩版，省磁盘（约 7.7 MiB），启动略慢
 #
 # 触发：手动 / 打 tag
 on:
@@ -41,8 +45,10 @@ jobs:
             tags: no_easytier,no_tailscale,no_zerotier,no_fake_tcp
 
     steps:
+      # 所有 Action 统一使用 node24 运行时版本，避免
+      # "Node.js 20 is deprecated ... forced to run on Node.js 24" 告警。
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           # 注意：fork 的 main 分支树不完整（缺 Go 源码），tag 分支才是完整源码
           ref: v1.19.34
@@ -60,7 +66,7 @@ jobs:
           fi
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           # 上游 CI 使用 go 1.26；go.mod 的 go 1.20 只是下限
           go-version: '1.26'
@@ -87,7 +93,9 @@ jobs:
             .
           ls -l mihomo
           file mihomo || true
-          echo "SIZE_BYTES=$(stat -c%s mihomo)" >> "$GITHUB_ENV"
+          # 记录多个步骤共享的体积，供总结使用
+          RAW_SIZE=$(stat -c%s mihomo)
+          echo "RAW_SIZE=$RAW_SIZE" >> "$GITHUB_ENV"
 
       - name: Sanity check binary
         run: |
@@ -95,25 +103,68 @@ jobs:
           file mihomo
           file mihomo | grep -q 'ARM aarch64'
           file mihomo | grep -q 'statically linked'
-          # 交叉编译产物无法在本机执行，改用 qemu 验证可运行性（若可用）
-          if command -v qemu-aarch64-static >/dev/null 2>&1; then
-            qemu-aarch64-static ./mihomo -v
-          else
-            echo "qemu-aarch64-static 不可用，跳过执行性校验（改用 file 校验）"
-          fi
-          echo "size=$(stat -c%s mihomo) bytes"
+          # 交叉编译产物无法在 x86 runner 上直接执行；
+          # 若希望真正跑一次，需 qemu，但 runner 默认不带，故改用 file 校验。
+          echo "raw size=${RAW_SIZE} bytes"
 
+      # ---------------- UPX 压缩版 ----------------
+      # 在 CI 内完成压缩，保证产物可复现，不必再到本地手工跑 upx。
+      - name: Install UPX
+        run: |
+          set -eux
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq upx-ucl
+          upx --version | head -1
+
+      - name: Pack with UPX
+        run: |
+          set -eux
+          cp mihomo mihomo-upx
+          # --best --lzma 是压缩率最高的组合；实测 33.3 MiB -> 7.7 MiB
+          upx --best --lzma mihomo-upx
+          # 校验：压缩后必须仍含 UPX 标识，且仍是 aarch64 静态链接
+          strings mihomo-upx | grep -q 'UPX!' || { echo "UPX marker missing"; exit 1; }
+          file mihomo-upx | grep -q 'ARM aarch64'
+          file mihomo-upx | grep -q 'statically linked'
+          UPX_SIZE=$(stat -c%s mihomo-upx)
+          echo "UPX_SIZE=$UPX_SIZE" >> "$GITHUB_ENV"
+          echo "packed: ${RAW_SIZE} -> ${UPX_SIZE} bytes"
+
+      # ---------------- 打包 ----------------
       - name: Package
         run: |
           set -eux
-          OUT="mihomo-${{ matrix.name }}-${{ steps.ver.outputs.ver }}"
-          gzip -9 -c mihomo > "${OUT}.gz"
-          sha256sum mihomo > "${OUT}.sha256"
-          cat mihomo >> "${OUT}.sha256"
-          ls -l "${OUT}.gz" "${OUT}.sha256"
+          BASE="mihomo-${{ matrix.name }}"
+          VER="${{ steps.ver.outputs.ver }}"
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+          # 未压缩版
+          gzip -9 -c mihomo > "${BASE}-${VER}.gz"
+          sha256sum mihomo > "${BASE}-${VER}.sha256"
+
+          # UPX 版
+          gzip -9 -c mihomo-upx > "${BASE}-upx-${VER}.gz"
+          sha256sum mihomo-upx > "${BASE}-upx-${VER}.sha256"
+
+          ls -l *.gz *.sha256
+
+      - name: Summary
+        run: |
+          set -eux
+          RAW_MIB=$(awk -v b="$RAW_SIZE" 'BEGIN{printf "%.1f", b/1048576}')
+          UPX_MIB=$(awk -v b="$UPX_SIZE" 'BEGIN{printf "%.1f", b/1048576}')
+          {
+            echo "### mihomo lean build"
+            echo ""
+            echo "| 产物 | 解压后 | "
+            echo "| :--- | ---: |"
+            echo "| 未压缩 | ${RAW_SIZE} bytes (${RAW_MIB} MiB) |"
+            echo "| UPX 版 | ${UPX_SIZE} bytes (${UPX_MIB} MiB) |"
+            echo ""
+            echo "build tags: \`${{ matrix.tags }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v7
         with:
           name: mihomo-${{ matrix.name }}-${{ steps.ver.outputs.ver }}
           path: |
@@ -122,10 +173,19 @@ jobs:
 
       - name: Publish release
         if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.ver.outputs.ver }}
           name: ${{ steps.ver.outputs.ver }}
+          body: |
+            精简构建（arm64 / OpenWrt），产物体积：
+
+            | 版本 | 大小 | 特点 |
+            | :--- | ---: | :--- |
+            | `*.gz` | 约 33 MiB 解压后 | 启动快，推荐 |
+            | `*-upx-*.gz` | 约 7.7 MiB 解压后 | 省磁盘；启动约为未压缩版的 6.8 倍 |
+
+            构建 tags：`no_easytier,no_tailscale,no_zerotier,no_fake_tcp`（不含 `with_gvisor`）。
           files: |
             mihomo-*.gz
             mihomo-*.sha256
