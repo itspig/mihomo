@@ -14,8 +14,9 @@ name: build-lean
 #     匿名页不可回收只能换出。未压缩版代码段是文件页，内核可按需回收。
 #   - 代价：闪存 8.1 MB -> 34.9 MB，overlay 余量 56 -> 29 MB，可接受。
 #
-# 产物（单一）：
-#   mihomo-<name>-<ver>.gz       未压缩版，启动快（解压后约 33 MiB）
+# 产物（单一，直接可执行，不再 gzip）：
+#   mihomo-<name>-<ver>          未压缩二进制，启动快（约 33 MiB）
+#   mihomo-<name>-<ver>.sha256   校验文件，内部文件名与资产名一致，可直接 `sha256sum -c`
 #
 # 触发：手动 / 打 tag / sync-upstream 同步新上游 tag 后自动触发
 on:
@@ -146,11 +147,17 @@ jobs:
           set -eux
           BASE="mihomo-${{ matrix.name }}"
           VER="${{ steps.ver.outputs.ver }}"
+          ASSET="${BASE}-${VER}"
 
-          gzip -9 -c mihomo > "${BASE}-${VER}.gz"
-          sha256sum mihomo > "${BASE}-${VER}.sha256"
+          # 直接发布可执行文件，使用端免去 gunzip 一步
+          cp mihomo "$ASSET"
+          chmod 755 "$ASSET"
 
-          ls -l *.gz *.sha256
+          # 校验文件里的文件名必须等于资产名，使用端才能直接 `sha256sum -c`
+          sha256sum "$ASSET" > "${ASSET}.sha256"
+
+          ls -l "$ASSET" "${ASSET}.sha256"
+          cat "${ASSET}.sha256"
 
       - name: Summary
         run: |
@@ -172,8 +179,7 @@ jobs:
         with:
           name: mihomo-${{ matrix.name }}-${{ steps.ver.outputs.ver }}
           path: |
-            mihomo-*.gz
-            mihomo-*.sha256
+            mihomo-linux-arm64-lean-*
 
       - name: Publish release
         if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
@@ -182,7 +188,13 @@ jobs:
           tag_name: ${{ steps.ver.outputs.ver }}
           name: ${{ steps.ver.outputs.ver }}
           body: |
-            精简构建（arm64 / OpenWrt）。
+            精简构建（arm64 / OpenWrt），**直接提供可执行二进制，无需解压**。
+
+            ```sh
+            gh release download <tag> --pattern 'mihomo-linux-arm64-lean-*'
+            chmod +x mihomo-linux-arm64-lean-<tag>
+            sha256sum -c mihomo-linux-arm64-lean-<tag>.sha256
+            ```
 
             自 2026-12-07 起不再提供 UPX 版：真机实测每次启动全量解压 1.75 s
             （init 自检 + 拉起合计 3.6 s）、瞬时匿名内存峰值约 42 MB，
@@ -190,8 +202,7 @@ jobs:
 
             构建 tags：`no_easytier,no_tailscale,no_zerotier,no_fake_tcp`（不含 `with_gvisor`）。
           files: |
-            mihomo-*.gz
-            mihomo-*.sha256
+            mihomo-linux-arm64-lean-*
           draft: false
           generate_release_notes: false
         env:
