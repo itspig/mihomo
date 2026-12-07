@@ -3,13 +3,21 @@ name: build-lean
 # 为 Xiaomi AX6S (mediatek/mt7622, aarch64, OpenWrt 25.12) 构建精简版 mihomo。
 # 动机：上游 release 的 linux-arm64 静态包约 55 MiB，而该机 overlay 仅剩 65 MiB，
 #       装入后几乎无余量，sysupgrade 会因空间不足失败。
-# 做法：裁掉未使用的重型依赖，并用 UPX 进一步压缩（另出一份未压缩版备用）。
+# 做法：裁掉未使用的重型依赖。
 #
-# 产物（每次构建双份）：
-#   mihomo-<name>-<ver>.gz       未压缩版，启动快（约 33 MiB）
-#   mihomo-<name>-upx-<ver>.gz   UPX 压缩版，省磁盘（约 7.7 MiB），启动略慢
+# 2026-12-07 起，产物不再做 UPX 压缩（此前为双产物：未压缩 + UPX）。
+# 依据真机实测（AX6S / A53 双核，同一介质交替 3 轮）：
+#   - UPX 版每次 exec 都要全量解压：启动 1.75 s vs 未压缩 0.02 s；
+#     且 init 脚本启动前先跑一次 `-t` 配置自检，合计每次启动 3.6 s vs 0.1 s。
+#   - UPX 解压需把 34.9 MB 镜像整块展开为匿名内存，瞬时峰值约 42 MB，
+#     在 242 MB 内存、可用约 50 MB 的机器上是真实的 OOM/swap 风险窗口；
+#     匿名页不可回收只能换出。未压缩版代码段是文件页，内核可按需回收。
+#   - 代价：闪存 8.1 MB -> 34.9 MB，overlay 余量 56 -> 29 MB，可接受。
 #
-# 触发：手动 / 打 tag
+# 产物（单一）：
+#   mihomo-<name>-<ver>.gz       未压缩版，启动快（解压后约 33 MiB）
+#
+# 触发：手动 / 打 tag / sync-upstream 同步新上游 tag 后自动触发
 on:
   workflow_dispatch:
     inputs:
@@ -47,13 +55,13 @@ jobs:
     steps:
       # 所有 Action 统一使用 node24 运行时版本，避免
       # "Node.js 20 is deprecated ... forced to run on Node.js 24" 告警。
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          # 注意：fork 的 main 分支树不完整（缺 Go 源码），tag 分支才是完整源码
-          ref: v1.19.34
-          fetch-depth: 1
 
+      # ---------------- 版本与检出 ref 解析 ----------------
+      # 注意：fork 的 main 分支树不完整（缺 Go 源码），必须检出上游 tag 的完整树。
+      # 此前 ref 硬编码 v1.19.34，会导致 sync-upstream 同步新 tag 触发构建时
+      # 仍检出旧源码、版本号却标成新 tag，故改为动态解析：
+      #   1) 版本号本身是 fork 中已存在的 tag（sync-upstream 刚推送的上游 tag）→ 检出该 tag
+      #   2) 否则（手动日期版本）→ 检出 fork 中最新的 v* tag
       - name: Resolve version
         id: ver
         run: |
@@ -64,6 +72,31 @@ jobs:
           else
             echo "ver=lean-$(date -u +%Y%m%d-%H%M)" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Resolve checkout ref
+        id: ref
+        env:
+          VER: ${{ steps.ver.outputs.ver }}
+        run: |
+          set -euo pipefail
+          REPO_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          if git ls-remote --tags "$REPO_URL" "refs/tags/${VER}" | grep -q .; then
+            REF="$VER"
+          else
+            REF=$(git ls-remote --tags "$REPO_URL" 'refs/tags/v*' \
+                  | grep -v '\^{}' | awk -F'/' '{print $NF}' | sort -V | tail -1)
+          fi
+          if [ -z "$REF" ]; then
+            echo "no usable tag found in fork, abort" >&2; exit 1
+          fi
+          echo "ref=${REF}" >> "$GITHUB_OUTPUT"
+          echo "checkout ref: ${REF}"
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.ref.outputs.ref }}
+          fetch-depth: 1
 
       - name: Setup Go
         uses: actions/setup-go@v7
@@ -107,29 +140,6 @@ jobs:
           # 若希望真正跑一次，需 qemu，但 runner 默认不带，故改用 file 校验。
           echo "raw size=${RAW_SIZE} bytes"
 
-      # ---------------- UPX 压缩版 ----------------
-      # 在 CI 内完成压缩，保证产物可复现，不必再到本地手工跑 upx。
-      - name: Install UPX
-        run: |
-          set -eux
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq upx-ucl
-          upx --version | head -1
-
-      - name: Pack with UPX
-        run: |
-          set -eux
-          cp mihomo mihomo-upx
-          # --best --lzma 是压缩率最高的组合；实测 33.3 MiB -> 7.7 MiB
-          upx --best --lzma mihomo-upx
-          # 校验：压缩后必须仍含 UPX 标识，且仍是 aarch64 静态链接
-          strings mihomo-upx | grep -q 'UPX!' || { echo "UPX marker missing"; exit 1; }
-          file mihomo-upx | grep -q 'ARM aarch64'
-          file mihomo-upx | grep -q 'statically linked'
-          UPX_SIZE=$(stat -c%s mihomo-upx)
-          echo "UPX_SIZE=$UPX_SIZE" >> "$GITHUB_ENV"
-          echo "packed: ${RAW_SIZE} -> ${UPX_SIZE} bytes"
-
       # ---------------- 打包 ----------------
       - name: Package
         run: |
@@ -137,13 +147,8 @@ jobs:
           BASE="mihomo-${{ matrix.name }}"
           VER="${{ steps.ver.outputs.ver }}"
 
-          # 未压缩版
           gzip -9 -c mihomo > "${BASE}-${VER}.gz"
           sha256sum mihomo > "${BASE}-${VER}.sha256"
-
-          # UPX 版
-          gzip -9 -c mihomo-upx > "${BASE}-upx-${VER}.gz"
-          sha256sum mihomo-upx > "${BASE}-upx-${VER}.sha256"
 
           ls -l *.gz *.sha256
 
@@ -151,16 +156,15 @@ jobs:
         run: |
           set -eux
           RAW_MIB=$(awk -v b="$RAW_SIZE" 'BEGIN{printf "%.1f", b/1048576}')
-          UPX_MIB=$(awk -v b="$UPX_SIZE" 'BEGIN{printf "%.1f", b/1048576}')
           {
             echo "### mihomo lean build"
             echo ""
-            echo "| 产物 | 解压后 | "
+            echo "| 产物 | 大小 | "
             echo "| :--- | ---: |"
-            echo "| 未压缩 | ${RAW_SIZE} bytes (${RAW_MIB} MiB) |"
-            echo "| UPX 版 | ${UPX_SIZE} bytes (${UPX_MIB} MiB) |"
+            echo "| \`${{ matrix.name }}\` | ${RAW_SIZE} bytes (${RAW_MIB} MiB) |"
             echo ""
             echo "build tags: \`${{ matrix.tags }}\`"
+            echo "checkout ref: \`${{ steps.ref.outputs.ref }}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload artifacts
@@ -178,12 +182,11 @@ jobs:
           tag_name: ${{ steps.ver.outputs.ver }}
           name: ${{ steps.ver.outputs.ver }}
           body: |
-            精简构建（arm64 / OpenWrt），产物体积：
+            精简构建（arm64 / OpenWrt）。
 
-            | 版本 | 大小 | 特点 |
-            | :--- | ---: | :--- |
-            | `*.gz` | 约 33 MiB 解压后 | 启动快，推荐 |
-            | `*-upx-*.gz` | 约 7.7 MiB 解压后 | 省磁盘；启动约为未压缩版的 6.8 倍 |
+            自 2026-12-07 起不再提供 UPX 版：真机实测每次启动全量解压 1.75 s
+            （init 自检 + 拉起合计 3.6 s）、瞬时匿名内存峰值约 42 MB，
+            对 242 MB 内存的 AX6S 得不偿失；未压缩版启动 0.02 s、峰值 13 MB。
 
             构建 tags：`no_easytier,no_tailscale,no_zerotier,no_fake_tcp`（不含 `with_gvisor`）。
           files: |
